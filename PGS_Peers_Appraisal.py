@@ -122,6 +122,7 @@ class Config:
     col_offered: str = ""       # heading of the offered / area column ("" = find it automatically)
     col_yield: str = ""         # heading of the estimated yield column ("" = automatic)
     col_home: str = ""          # heading of the home / self consumption column ("" = automatic)
+    crop_block: str = ""        # sheets with several crops: which crop block of the sheet to add ("" = the first)
     start_at: int = 1           # start at this farmer number of the dropdown list
     max_count: int = 0          # 0 = all farmers
     test_mode: bool = False     # fill the first farmer but do NOT press ADD
@@ -142,7 +143,8 @@ def parse_specials(text: str):
     """One farmer per line:  name, offered, expected yield, self consumption  (tab / comma / ; / | separated,
     so a few cells can be pasted straight from Excel). Returns (specials, error_message_or_None)."""
     out = []
-    pat = re.compile(r"^(.*?)\s*[\t,;|]+\s*([\d.]+)\s*[\t,;|]+\s*([\d.]+)\s*[\t,;|]+\s*([\d.]+)\s*$")
+    pat = re.compile(r"^(.*?)\s*[\t,;|]+\s*([\d.]+)\s*[\t,;|]+\s*([\d.]+)\s*[\t,;|]+\s*([\d.]+)"
+                     r"(?:\s*[\t,;|]+\s*([\d./]+))?\s*$")
     for n, line in enumerate(str(text or "").splitlines(), start=1):
         if not line.strip() or line.strip().startswith("#"):
             continue
@@ -154,7 +156,7 @@ def parse_specials(text: str):
             vals = [to_num(m.group(i)) for i in (2, 3, 4)]
         except ValueError:
             return None, f"Special farmers, line {n}: the three numbers must be plain numbers."
-        out.append((m.group(1).strip(), m.group(2), m.group(3), m.group(4)))
+        out.append((m.group(1).strip(), m.group(2), m.group(3), m.group(4), m.group(5) or ""))
     return tuple(out), None
 
 
@@ -193,7 +195,7 @@ def _crop_from_header(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip().upper()
 
 
-def _header_scan(rows, picks=("", "", "")):
+def _header_scan(rows, picks=("", "", ""), block=""):
     """Finds the header rows. picks = headings chosen by the user for (offered/area, yield, home consumption);
     "" = detect that column automatically. Returns a dict (cols, father, first, crop, labels, used_picks) or None."""
     width = max((len(r) for r in rows), default=0)
@@ -232,6 +234,28 @@ def _header_scan(rows, picks=("", "", "")):
                                       find("area", none_of=bad)) if v is not None), None)
             y = by_label(picks[1]) if use and picks[1] else find("estimated", "expected", "yield")
             sc = by_label(picks[2]) if use and picks[2] else find("self", "home consumption", "consumption")
+            # crop blocks: every "<crop> Area" column with an estimated-yield and a home-consumption column after it
+            groups = []
+            acs = [j for j, c in enumerate(cells) if c and "area" in c and not any(x in c for x in bad)
+                   and j not in (n, f)]
+            if len(acs) > 1:
+                acs = [j for j in acs if "sown" not in cells[j]] or acs
+            for k, a in enumerate(acs):
+                end = acs[k + 1] if k + 1 < len(acs) else width
+                gy = next((j for j in range(a + 1, end)
+                           if any(w in cells[j] for w in ("estimated", "expected", "yield"))), None)
+                gh = next((j for j in range(a + 1, end)
+                           if any(w in cells[j] for w in ("home", "self", "consumption"))), None)
+                if gy is not None and gh is not None:
+                    groups.append((_crop_from_header(low[a]) or f"CROP {k + 1}", a, gy, gh))
+            bfound = None
+            if block and not (use and any(picks)):
+                g = (next((g for g in groups if norm(g[0]) == norm(block)), None)
+                     or next((g for g in groups if norm(block) in norm(g[0]) or norm(g[0]) in norm(block)), None))
+                bfound = g is not None
+                if g:
+                    o, y, sc = g[1], g[2], g[3]
+            reg = next((j for j, c in enumerate(cells) if c and "registered" in c and "area" in c), None)
             if None in (n, o, y, sc) or len({n, o, y, sc}) != 4:
                 continue
             crop = _crop_from_header(low[o]) if "area sown" not in cells[o] else ""
@@ -240,8 +264,21 @@ def _header_scan(rows, picks=("", "", "")):
                 crop = re.sub(r"[()]", " ", m.group(1)).strip().upper() if m else ""
             labels = [(j, low[j]) for j in range(width) if low[j] and j not in (n, f)]
             return dict(cols=(n, o, y, sc), father=f, first=i + 1 + (1 if merged else 0), crop=crop,
-                        labels=labels, used_picks=use)
+                        labels=labels, used_picks=use, groups=groups, reg=reg, block_ok=bfound)
     return None
+
+
+def sheet_crops(path: str, sheet_index: int = 0):
+    """Names of the crop blocks of one sheet (a sheet with several 'Area / Yield / Home consumption' groups)."""
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        ws = wb.worksheets[min(max(sheet_index, 0), len(wb.worksheets) - 1)]
+        rows = [list(r) for r in ws.iter_rows(min_row=1, max_row=30, values_only=True)]
+        wb.close()
+    except Exception:
+        return []
+    h = _header_scan(rows)
+    return [g[0] for g in h["groups"]] if h and len(h["groups"]) > 1 else []
 
 
 def sheet_headers(path: str, sheet_index: int = 0):
@@ -274,7 +311,7 @@ def sheet_headers(path: str, sheet_index: int = 0):
     return out
 
 
-def read_specials_excel(path: str, sheet_index: int = 0, picks=("", "", ""), notes=None):
+def read_specials_excel(path: str, sheet_index: int = 0, picks=("", "", ""), notes=None, block=""):
     """Reads one sheet: a row per farmer with name (+ father / husband name), area, expected yield and self
     (home) consumption. The headers may span two rows. picks = headings of the area / yield / home consumption
     columns chosen in the app ("" = automatic). Returns (lines, skipped_count, error, crop_from_header)."""
@@ -285,14 +322,28 @@ def read_specials_excel(path: str, sheet_index: int = 0, picks=("", "", ""), not
     ws = wb.worksheets[min(max(sheet_index, 0), len(wb.worksheets) - 1)]
     rows = [list(r) for r in ws.iter_rows(values_only=True)]
     wb.close()
-    h = _header_scan(rows, tuple(picks))
+    h = _header_scan(rows, tuple(picks), block)
     if not h:
         return None, 0, ("The column headings were not found on that sheet. It needs the farmer name, the area, the "
                          "expected yield and the self (home) consumption - choose the columns in the app."), ""
     if any(picks) and not h["used_picks"] and notes is not None:
         notes.append("the column(s) you chose were not found on this sheet - used automatic detection instead")
     cols, father, first, crop = h["cols"], h["father"], h["first"], h["crop"]
-    lines, skipped, bad_run = [], 0, 0
+    groups, reg = h["groups"], h["reg"]
+    if notes is not None and block and h["block_ok"] is False:
+        notes.append(f"this sheet has no crop '{block}' - the first crop of the sheet was used")
+    if notes is not None and len(groups) > 1 and not any(picks) and not block:
+        notes.append(f"this sheet has {len(groups)} crops ({', '.join(g[0] for g in groups)}); only {crop or 'the first'} "
+                     f"is added in this run - choose another in 'Crop in the sheet' and run again")
+    numcols = [g[1] for g in groups] + ([reg] if reg is not None else [])
+
+    def isnum(v):
+        try:
+            to_num(v)
+            return True
+        except (ValueError, TypeError):
+            return False
+    lines, skipped, bad_run, not_grown = [], 0, 0, 0
     for r in rows[first:]:
         def cell(k):
             return r[k] if k is not None and k < len(r) else None
@@ -303,6 +354,10 @@ def read_specials_excel(path: str, sheet_index: int = 0, picks=("", "", ""), not
         try:
             nums = [to_num(cell(c)) for c in cols[1:]]
         except (ValueError, TypeError):
+            if any(isnum(cell(c)) for c in numcols):          # a farmer row that just has no number for this crop
+                not_grown += 1
+                bad_run = 0
+                continue
             skipped += 1
             bad_run += 1
             if lines and bad_run >= 3:                # the farmer table is over (notes / checklists follow)
@@ -310,7 +365,21 @@ def read_specials_excel(path: str, sheet_index: int = 0, picks=("", "", ""), not
                 break
             continue
         bad_run = 0
-        lines.append(f"{name}{' S/O ' + dad if dad else ''}, " + ", ".join(fmt_num(round(x, 6)) for x in nums))
+        alts = []                                     # other numbers the portal may show as 'Offered for organic'
+        if reg is not None and isnum(cell(reg)):
+            alts.append(to_num(cell(reg)))
+        if len(groups) > 1:
+            tot = sum(to_num(cell(g[1])) for g in groups if isnum(cell(g[1])))
+            if tot:
+                alts.append(tot)
+        alts = [a for i, a in enumerate(alts) if abs(a - nums[0]) > 1e-9 and a not in alts[:i]]
+        lines.append(f"{name}{' S/O ' + dad if dad else ''}, " + ", ".join(fmt_num(round(x, 6)) for x in nums)
+                     + (", " + "/".join(fmt_num(round(a, 6)) for a in alts) if alts else ""))
+    if notes is not None and not_grown:
+        notes.append(f"{not_grown} farmer(s) in the sheet have no {crop or 'value'} (blank / NA) - they are not added")
+    if not lines and not_grown:
+        return None, skipped, (f"No farmer on that sheet has numbers for {crop or 'this crop'}: its estimated yield / "
+                               f"home consumption are blank or NA."), crop
     if not lines:
         return None, skipped, ("No farmer rows found on that sheet. It needs the farmer name, area, expected yield "
                                "and self (home) consumption in each row."), crop
@@ -572,9 +641,12 @@ class Runner:
         c = self.cfg
         return tuple("" if is_auto(x) else x.strip() for x in (c.col_offered, c.col_yield, c.col_home))
 
+    def block(self):
+        return "" if is_auto(self.cfg.crop_block) else self.cfg.crop_block.strip()
+
     def overlap(self, idx, option_keys):
         """How many of the sheet's farmers are in the portal's Farmer dropdown (0..1 of the dropdown)."""
-        lines, _, err, _ = read_specials_excel(self.cfg.excel_file, idx, self.picks())
+        lines, _, err, _ = read_specials_excel(self.cfg.excel_file, idx, self.picks(), None, self.block())
         if err or not option_keys:
             return 0.0
         keys = {fkey(l.split(",")[0]) for l in lines}
@@ -628,7 +700,7 @@ class Runner:
             raise FatalError("The group name could not be read from the page, so the sheet cannot be chosen "
                              "automatically. Choose the sheet in the app (Sheet box) and try again.")
         notes = []
-        lines, skipped, err, crop = read_specials_excel(cfg.excel_file, idx, self.picks(), notes)
+        lines, skipped, err, crop = read_specials_excel(cfg.excel_file, idx, self.picks(), notes, self.block())
         if err:
             raise FatalError(f"Sheet '{sheets[idx][0].strip()}': {err}")
         for n_ in notes:
@@ -774,9 +846,12 @@ class Runner:
             why = ("all the Excel lines for this name were already used" if text in self.used_names
                    else "this farmer is not in the Excel sheet")
             return ("Skipped", shown, "", "", "", why + " - fill this farmer by hand")
-        cands = [l for l in lines if abs(to_num(l[1]) - offered) <= 1e-6]
+        def offered_ok(l):                    # the crop's own area, or (several crops) the registered / total area
+            vals = [l[1]] + [x for x in (l[4].split("/") if len(l) > 4 and l[4] else []) if x]
+            return any(abs(to_num(v) - offered) <= 1e-6 for v in vals)
+        cands = [l for l in lines if offered_ok(l)]
         if not cands:
-            said = " / ".join(sorted({l[1] for l in lines}))
+            said = " / ".join(sorted({v for l in lines for v in [l[1]] + (l[4].split("/") if len(l) > 4 and l[4] else [])}))
             return ("Skipped", shown, "", "", "", f"the Excel says area {said} ha but the portal shows offered "
                                                   f"{shown} ha - fill this farmer by hand")
         if len({(l[2], l[3]) for l in cands}) > 1:
@@ -785,7 +860,7 @@ class Runner:
         sp = cands[0]
         lines.remove(sp)                      # a second farmer with the same name takes the next row
         self.used_names.add(text)
-        area, yld, own = shown, sp[2], sp[3]
+        area, yld, own = fmt_num(to_num(sp[1])), sp[2], sp[3]        # the crop's own area from the Excel
         note = "from Excel"
         for key, val in (("area", area), ("yield", yld), ("self", own)):
             await f[key].fill(val, timeout=ACTION_TIMEOUT)
@@ -1792,6 +1867,7 @@ class MainScreen(ctk.CTkFrame):
         self.excel = tk.StringVar()
         self.sheet_choice = tk.StringVar(value=AUTO_SHEET)
         self.sheet_names = {}                      # text shown in the Sheet box -> real sheet name
+        self.crop_block = tk.StringVar(value=AUTO_COL)
         self.col_off = tk.StringVar(value=AUTO_COL)
         self.col_yld = tk.StringVar(value=AUTO_COL)
         self.col_home = tk.StringVar(value=AUTO_COL)
@@ -1854,9 +1930,16 @@ class MainScreen(ctk.CTkFrame):
             cb = combo(row, var, [AUTO_COL], 150)
             cb.pack(side="left", padx=(6, 16))
             self.col_combos.append(cb)
+        brow = ctk.CTkFrame(b, fg_color="transparent")
+        brow.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        label(brow, "Crop in the sheet:", 12, SOFT).pack(side="left")
+        self.block_combo = combo(brow, self.crop_block, [AUTO_COL], 190)
+        self.block_combo.pack(side="left", padx=(6, 12))
+        label(brow, "only for sheets with several crops (e.g. G.CHILLY / PUMPKIN / ORANGE): this run adds the crop "
+                    "you pick; run again for the next one", 11, MUTED).pack(side="left")
         label(b, "Every farmer in the portal's dropdown is filled from the sheet. A farmer who is not in the sheet, or "
                  "whose area does not match, is skipped and listed - nothing is guessed.", 11, MUTED, anchor="w",
-              wraplength=900, justify="left").grid(row=4, column=0, sticky="w", pady=(8, 0))
+              wraplength=900, justify="left").grid(row=5, column=0, sticky="w", pady=(8, 0))
 
         # 2 - options
         c2 = Card(body, 2, "Options", "Which farmers, speed, and where the result is saved")
@@ -1969,7 +2052,7 @@ class MainScreen(ctk.CTkFrame):
         """Fill the three column boxes with the headings of the chosen sheet (first sheet when on Auto)."""
         try:
             p = self.excel.get().strip().strip('"')
-            labels = []
+            labels, idx = [], 0
             if p and Path(p).is_file():
                 sheets, err = excel_sheets(p)
                 if sheets:
@@ -1983,6 +2066,10 @@ class MainScreen(ctk.CTkFrame):
                 shown.append(t if seen[t] == 1 else f"{t} (column {j + 1})")
             for cb in self.col_combos:
                 cb.configure(values=[AUTO_COL] + shown)
+            crops = sheet_crops(p, idx) if labels else []
+            self.block_combo.configure(values=[AUTO_COL] + crops)
+            if self.crop_block.get() not in [AUTO_COL] + crops:
+                self.crop_block.set(AUTO_COL)
         except Exception:
             pass
 
@@ -2013,10 +2100,11 @@ class MainScreen(ctk.CTkFrame):
             return self._bad(err)
         sheet = self.sheet_names.get(self.sheet_choice.get(), "")
         cols = ["" if is_auto(v.get()) else v.get().strip() for v in (self.col_off, self.col_yld, self.col_home)]
+        block = "" if is_auto(self.crop_block.get()) else self.crop_block.get().strip()
         if sheet and sheet not in [n for n, _ in sheets]:
             return self._bad("That sheet is no longer in the Excel file. Choose the sheet again.")
         if sheet:
-            lines, _, err, _crop = read_specials_excel(excel, [n for n, _ in sheets].index(sheet), tuple(cols))
+            lines, _, err, _crop = read_specials_excel(excel, [n for n, _ in sheets].index(sheet), tuple(cols), None, block)
             if err:
                 return self._bad(err)
         try:
@@ -2039,7 +2127,7 @@ class MainScreen(ctk.CTkFrame):
         except ValueError:
             return self._bad("Delay must be a number of milliseconds.")
         return Config(out_dir=self.out_dir.get().strip() or str(default_output_dir()), category=category, crop=crop,
-                      excel_file=excel, sheet=sheet, col_offered=cols[0], col_yield=cols[1], col_home=cols[2], start_at=start, max_count=mx, test_mode=self.test_mode.get(), slow_mo=slow,
+                      excel_file=excel, sheet=sheet, col_offered=cols[0], col_yield=cols[1], col_home=cols[2], crop_block=block, start_at=start, max_count=mx, test_mode=self.test_mode.get(), slow_mo=slow,
                       browser_channel=load_settings().get("browser_channel", ""))
 
     # ── actions ──
@@ -2234,7 +2322,7 @@ class MainScreen(ctk.CTkFrame):
         save_settings(ui_peer={
             "category": self.category.get(), "crop": self.crop.get(),
             "excel": self.excel.get(), "sheet": self.sheet_names.get(self.sheet_choice.get(), ""),
-            "col_off": self.col_off.get(), "col_yld": self.col_yld.get(), "col_home": self.col_home.get(),
+            "crop_block": self.crop_block.get(), "col_off": self.col_off.get(), "col_yld": self.col_yld.get(), "col_home": self.col_home.get(),
             "start_at": self.start_at.get(), "max_count": self.max_count.get(), "test_mode": self.test_mode.get(),
             "slow_mo": self.slow_mo.get(), "out": self.out_dir.get(),
             "comply": self.comply.get(), "status_text": self.status_text.get(), "status_values": self.status_values,
@@ -2249,6 +2337,7 @@ class MainScreen(ctk.CTkFrame):
         self.excel.set(d.get("excel", ""))
         if self.excel.get() and Path(self.excel.get()).is_file():
             self._refresh_sheets(keep=d.get("sheet", ""))
+        self.crop_block.set(d.get("crop_block", AUTO_COL) or AUTO_COL)
         self.col_off.set(d.get("col_off", AUTO_COL) or AUTO_COL)
         self.col_yld.set(d.get("col_yld", AUTO_COL) or AUTO_COL)
         self.col_home.set(d.get("col_home", AUTO_COL) or AUTO_COL)
