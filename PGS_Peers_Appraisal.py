@@ -917,6 +917,10 @@ class Runner:
                     await self.do_compliance(context, cmd[1])
                 elif cmd[0] == "status_options":
                     await self.read_status_options(context)
+                elif cmd[0] == "open_draft":
+                    await self.open_draft(context)
+                elif cmd[0] == "nc":
+                    await self.do_nc(context, cmd[1])
             except FatalError:
                 raise
             except Exception as exc:
@@ -1023,13 +1027,20 @@ class Runner:
             self.log(f"   could not answer: {b}", "warn")
 
         # 2 - recommended status for every member
+        await self.set_member_status(page, status)
+
+    async def set_member_status(self, page, status, empty_ok=False, final=True):
+        """Recommended Status for every member still in the 'members found complying' table."""
         if not status:
             self.log("   No recommended status chosen - members left as they are.", "warn")
             return
         data = await page.evaluate(self._JS_MEMBER_SELECTS)
         selects = page.locator("select")
         done = bad = 0
-        if not data["selects"]:
+        if not data["selects"] or (empty_ok and not data["scoped"]):
+            if empty_ok:
+                self.log("   No member is left in the 'complying' list, so no Recommended Status is needed.", "ok")
+                return
             dump = await self.debug_dump(page, "members_table_not_found")
             self.log(f"   The members table (Recommended Status) was not found. Details saved in {dump}", "err")
             return
@@ -1051,7 +1062,8 @@ class Runner:
             await asyncio.sleep(0.2)
         self.log(f"   Members set to \"{status}\": {done} of {len(data['selects'])}"
                  + (f"   (problems: {bad})" if bad else ""), "ok" if not bad else "warn")
-        self.log("   Nothing was submitted - check the page, then click Submit yourself.", "head")
+        if final:
+            self.log("   Nothing was submitted - check the page, then click Submit yourself.", "head")
 
     async def read_status_options(self, context):
         page = await self.find_page_with(context, self._FIND_MEMBERS)
@@ -1070,6 +1082,361 @@ class Runner:
             return
         self.emit(("status_options", names))
         self.log("Recommended Status choices on this page: " + ", ".join(names), "ok")
+
+    # -- open the draft and go to the compliance page --
+    _JS_TAG_CLICK = r"""(src) => {
+        const re = new RegExp(src, 'i');
+        const els = [...document.querySelectorAll('button, a, input[type=submit], input[type=button], [role=button]')];
+        const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+        const txt = e => ((e.tagName === 'INPUT' ? e.value : (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+        document.querySelectorAll('[data-pgs-click]').forEach(e => e.removeAttribute('data-pgs-click'));
+        const hit = els.filter(e => re.test(txt(e)) && vis(e));
+        if (hit.length) hit[0].setAttribute('data-pgs-click', '1');
+        return hit.length;
+    }"""
+
+    _JS_DRAFTS = r"""() => {
+        const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+        document.querySelectorAll('[data-pgs-draft]').forEach(e => e.removeAttribute('data-pgs-draft'));
+        const out = [];
+        [...document.querySelectorAll('table tr')].forEach(tr => {
+            const cells = [...tr.children].map(c => norm(c.innerText));
+            if (!cells.some(c => /^draft$/i.test(c))) return;
+            const last = tr.children[tr.children.length - 1];
+            const act = last && last.querySelector('a, button, input[type=button], [role=button]');
+            if (!act) return;
+            act.setAttribute('data-pgs-draft', String(out.length));
+            out.push(cells.filter(c => c));
+        });
+        return out;
+    }"""
+
+    async def click_text(self, page, pattern):
+        n = await page.evaluate(self._JS_TAG_CLICK, pattern)
+        if not n:
+            return False
+        await page.locator('[data-pgs-click="1"]').first.click(timeout=ACTION_TIMEOUT)
+        return True
+
+    async def wait_clauses(self, context, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            pg = await self.find_page_with(context, self._FIND_CLAUSES)
+            if pg is not None:
+                return pg
+            await asyncio.sleep(0.5)
+        return None
+
+    async def open_draft(self, context):
+        self.log("=== Opening the draft and going to the compliance page ===", "head")
+        pg = await self.find_page_with(context, self._FIND_CLAUSES)
+        if pg is not None:
+            self.log("   The compliance page is already open.", "ok")
+            return
+        page = await self.find_page_with(context, "() => !!document.querySelector('table') && /peers appraisal list/i.test(document.body.innerText)")
+        if page is not None:
+            await page.bring_to_front()
+            drafts = await page.evaluate(self._JS_DRAFTS)
+            if not drafts:
+                self.log("   No row with status 'Draft' was found in the Peers Appraisal List. Open the list page "
+                         "(Peers Appraisal in the left menu) and make sure the draft is visible, then try again.", "err")
+                return
+            if len(drafts) > 1:
+                self.log(f"   {len(drafts)} drafts found - opening the first one: {' | '.join(drafts[0])}", "warn")
+            else:
+                self.log(f"   Draft found: {' | '.join(drafts[0])}", "ok")
+            await page.locator('[data-pgs-draft="0"]').first.click(timeout=ACTION_TIMEOUT)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=NAV_TIMEOUT)
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+        else:
+            page = await self.find_page_with(context, "() => /update\\s*&\\s*next|save\\s*&\\s*next/i.test(document.body.innerText)")
+            if page is None:
+                tab = context.pages[-1] if context.pages else None
+                if tab is not None:
+                    dump = await self.debug_dump(tab, "draft_not_found")
+                    self.log(f"   (page details saved in {dump})", "warn")
+                self.log("Neither the Peers Appraisal List nor an open draft was found. In the browser, open "
+                         "Peers Appraisal in the left menu, then click this button again.", "err")
+                return
+        end = time.time() + 20
+        while time.time() < end:                          # wait for the draft page and its Update & Next button
+            page = await self.find_page_with(context, "() => /update\\s*&\\s*next|save\\s*&\\s*next/i.test(document.body.innerText)") or page
+            if await page.evaluate(self._JS_TAG_CLICK, r"^\s*(update|save)\s*(&|and)\s*next\s*$"):
+                break
+            await asyncio.sleep(0.5)
+        else:
+            self.log("   The 'Update & Next' button was not found on the draft page. Click it yourself, then use "
+                     "the NC button.", "err")
+            return
+        await page.bring_to_front()
+        before = len(self.dialog_msgs)
+        await page.locator('[data-pgs-click="1"]').first.click(timeout=ACTION_TIMEOUT)
+        self.log("   Clicked 'Update & Next'.", "ok")
+        cp = await self.wait_clauses(context, 25)
+        if cp is None:
+            msg = " / ".join(self.dialog_msgs[before:])
+            self.log("   The compliance page did not appear" + (f" - the portal said: {msg[:200]}" if msg else "")
+                     + ". Check the browser, fix anything the portal complains about, then continue.", "err")
+            return
+        self.log("   The compliance page is open.", "ok")
+
+    # -- give NC (non-compliance) to farmers --
+    _JS_CLAUSE_ROWS = r"""() => {
+        const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const tables = [...document.querySelectorAll('table')].filter(t => /standard clause/i.test(t.innerText || ''));
+        tables.sort((a, b) => (a.textContent || '').length - (b.textContent || '').length);
+        const scope = tables[0];
+        if (!scope) return [];
+        document.querySelectorAll('[data-pgs-row]').forEach(e => e.removeAttribute('data-pgs-row'));
+        document.querySelectorAll('[data-pgs-radio]').forEach(e => e.removeAttribute('data-pgs-radio'));
+        const labelOf = r => {
+            let t = '';
+            if (r.labels && r.labels.length) t = r.labels[0].innerText;
+            if (!norm(t) && r.closest('label')) t = r.closest('label').innerText;
+            if (!norm(t)) { let n = r.nextSibling; while (n && !norm(t)) { t = n.textContent; n = n.nextSibling; } }
+            if (!norm(t) && r.nextElementSibling) t = r.nextElementSibling.innerText;
+            t = norm(t);
+            if (!t) { const v = norm(r.value); if (['yes', 'y'].includes(v)) t = 'yes'; if (['no', 'n'].includes(v)) t = 'no'; }
+            return t;
+        };
+        const out = [];
+        [...scope.rows].forEach((tr, i) => {
+            const radios = [...tr.querySelectorAll('input[type=radio]')];
+            if (radios.length < 2) return;
+            tr.setAttribute('data-pgs-row', String(i));
+            const labs = radios.map(r => labelOf(r));
+            radios.forEach((r, k) => r.setAttribute('data-pgs-radio', i + '-' + labs[k]));
+            out.push({i, label: (tr.cells[0] ? tr.cells[0].innerText : '').replace(/\s+/g, ' ').trim(), radios: labs});
+        });
+        return out;
+    }"""
+
+    _JS_TICK = r"""(row, detail) => {
+        const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const want = norm(detail);
+        const lab = c => {
+            let t = '';
+            if (c.labels && c.labels.length) t = c.labels[0].innerText;
+            if (!norm(t) && c.closest('label')) t = c.closest('label').innerText;
+            if (!norm(t)) { let n = c.nextSibling; while (n && !norm(t)) { t = n.textContent; n = n.nextSibling; } }
+            if (!norm(t) && c.nextElementSibling) t = c.nextElementSibling.innerText;
+            if (!norm(t) && c.parentElement) t = c.parentElement.innerText;
+            return norm(t);
+        };
+        const items = [...row.querySelectorAll('input[type=checkbox]')].map(c => [c, lab(c)]);
+        const hits = items.filter(x => want && x[1].includes(want));
+        if (hits.length !== 1) return {n: hits.length, labels: items.map(x => x[1])};
+        items.forEach(x => { const should = x[0] === hits[0][0]; if (x[0].checked !== should) x[0].click(); });
+        return {n: 1, ok: hits[0][0].checked, label: hits[0][1]};
+    }"""
+
+    _JS_TAG_ADD = r"""(row) => {
+        row.querySelectorAll('[data-pgs-add]').forEach(e => e.removeAttribute('data-pgs-add'));
+        const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+        const txt = e => ((e.tagName === 'INPUT' ? e.value : (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+        const hit = [...row.querySelectorAll('button, a, input[type=button], input[type=submit], [role=button]')]
+            .filter(e => /^\s*add\b/i.test(txt(e)) && vis(e));
+        if (hit.length) hit[0].setAttribute('data-pgs-add', '1');
+        return hit.length;
+    }"""
+
+    _JS_NC_ROWS = r"""() => {
+        const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+        const tables = [...document.querySelectorAll('table')].filter(t => /nc status/i.test(t.innerText || '') && /action taken/i.test(t.innerText || ''));
+        tables.sort((a, b) => (a.textContent || '').length - (b.textContent || '').length);
+        const scope = tables[0];
+        if (!scope) return {found: false, rows: []};
+        document.querySelectorAll('[data-pgs-ncsel]').forEach(e => e.removeAttribute('data-pgs-ncsel'));
+        const head = [...scope.rows].find(r => /nc status/i.test(r.innerText || ''));
+        const hs = head ? [...head.cells].map(c => norm(c.innerText).toLowerCase()) : [];
+        const ncCol = hs.findIndex(h => h.includes('nc status')), actCol = hs.findIndex(h => h.includes('action'));
+        const out = [];
+        [...scope.rows].forEach((tr, ri) => {
+            if (tr === head) return;
+            const sels = tr.querySelectorAll('select');
+            if (!sels.length) return;
+            const pick = (col, tag) => {
+                const cell = col >= 0 ? tr.cells[col] : null;
+                const s = cell ? cell.querySelector('select') : null;
+                if (!s) return null;
+                s.setAttribute('data-pgs-ncsel', ri + '-' + tag);
+                return {options: [...s.options].map(o => [o.value, norm(o.textContent)]),
+                        current: s.selectedIndex < 0 ? '' : norm(s.options[s.selectedIndex].textContent)};
+            };
+            out.push({ri, name: norm(tr.cells[0] ? tr.cells[0].innerText : ''), nc: pick(ncCol, 'nc'), act: pick(actCol, 'act')});
+        });
+        return {found: true, rows: out};
+    }"""
+
+    async def do_nc(self, context, job):
+        clause = str(job.get("clause", "")).strip() or "Fertilization"
+        detail = str(job.get("detail", "")).strip()
+        nc_status = str(job.get("nc_status", "")).strip()
+        action = str(job.get("action", "")).strip()
+        count = int(job.get("count") or 0)
+        others_yes = bool(job.get("others_yes", True))
+        status = str(job.get("status", "")).strip()
+        self.log(f"=== Non-compliance: {clause} = No, reason \"{detail}\", every farmer"
+                 + (f" (first {count})" if count else "") + " ===", "head")
+        if not detail:
+            self.log("   Type the reason to tick (for example 'Suspected use of chemical fertilizer').", "err")
+            return
+        page = await self.find_page_with(context, self._FIND_CLAUSES)
+        if page is None:
+            tab = context.pages[-1] if context.pages else None
+            if tab is not None:
+                dump = await self.debug_dump(tab, "compliance_page_not_found")
+                self.log(f"   (page details saved in {dump})", "warn")
+            self.log("The compliance page was not found. Click \"Open draft + Update & Next\" (or Update & Next in "
+                     "the browser) first, then click this button again.", "err")
+            return
+        await page.bring_to_front()
+
+        # 1 - Yes for every other clause, No for the chosen one
+        rows = await page.evaluate(self._JS_CLAUSE_ROWS)
+        want = self._key(clause)
+        target = next((r for r in rows if self._key(r["label"]) == want), None) \
+            or next((r for r in rows if want and want in self._key(r["label"])), None)
+        if target is None:
+            names = ", ".join(r["label"] for r in rows) or "none found"
+            self.log(f"   The clause {clause!r} was not found (clauses on the page: {names}).", "err")
+            return
+        yes_n = 0
+        if others_yes:
+            for r in rows:
+                if r is target or "yes" not in r["radios"]:
+                    continue
+                ok = await page.locator(f'[data-pgs-radio="{r["i"]}-yes"]').first.evaluate(
+                    "e => { if (!e.checked) e.click(); return e.checked; }")
+                yes_n += 1 if ok else 0
+            self.log(f"   Other clauses answered Yes: {yes_n} of {len(rows) - 1}", "ok" if yes_n == len(rows) - 1 else "warn")
+        if "no" not in target["radios"]:
+            self.log(f"   The clause {target['label']!r} has no 'No' choice.", "err")
+            return
+        await page.locator(f'[data-pgs-radio="{target["i"]}-no"]').first.evaluate(
+            "e => { if (!e.checked) e.click(); return e.checked; }")
+        await asyncio.sleep(0.9)
+        row = page.locator(f'[data-pgs-row="{target["i"]}"]')
+        sel = row.locator("select").first
+        if await row.locator("select").count() == 0:
+            dump = await self.debug_dump(page, "nc_farmer_box_not_found")
+            self.log(f"   The Farmer box did not appear after choosing No for {target['label']}. "
+                     f"Details saved in {dump}", "err")
+            return
+
+        # 2 - every farmer: pick the farmer, tick the reason, press ADD
+        opts = [o for o in await self.read_options(sel) if not norm(o[1]).startswith("--") and norm(o[1]) not in ("", "select")]
+        if not opts:
+            self.log("   The Farmer box in this clause is empty (everyone may already be added).", "warn")
+        if count:
+            opts = opts[:count]
+        self.log(f"   Giving NC to {len(opts)} farmer(s)...", "head")
+        done = failed = streak = 0
+        for n, (v, t) in enumerate(opts, start=1):
+            if self.stop.is_set():
+                self.log("Stopped by user.", "warn")
+                break
+            try:
+                await self.choose(sel, (v, t))
+                await asyncio.sleep(0.4)
+                tick = await row.evaluate(self._JS_TICK, detail)
+                if tick["n"] != 1:
+                    shown = " | ".join(tick["labels"][:12]) or "no tick boxes found"
+                    self.log(f"   Could not find exactly one tick box for \"{detail}\" "
+                             f"({tick['n']} matched). Reasons on the page: {shown}", "err")
+                    return
+                if not tick["ok"]:
+                    self.log(f"   [{n}/{len(opts)}] {t}: the tick box would not stay ticked", "err")
+                    failed += 1
+                    continue
+                if not await row.evaluate(self._JS_TAG_ADD):
+                    self.log("   The ADD button was not found in this clause.", "err")
+                    return
+                cells_before = await row.evaluate("r => r.querySelectorAll('table td').length")
+                dialogs_before = len(self.dialog_msgs)
+                await row.locator('[data-pgs-add="1"]').first.click(timeout=ACTION_TIMEOUT)
+                ok, why = False, "pressing ADD had no visible effect"
+                end = time.time() + 7
+                while time.time() < end:
+                    await asyncio.sleep(0.35)
+                    if len(self.dialog_msgs) > dialogs_before:
+                        msg = " / ".join(self.dialog_msgs[dialogs_before:])
+                        if re.search(r"success|added|saved", msg, re.I) and not re.search(r"not|invalid|error|fail|already|please", msg, re.I):
+                            ok = True
+                        else:
+                            why = f"portal said: {msg[:150]}"
+                            break
+                    gone = not any(ov == v and ot == t for ov, ot in await self.read_options(sel))
+                    grew = await row.evaluate("r => r.querySelectorAll('table td').length") > cells_before
+                    if gone or grew:
+                        ok = True
+                        break
+                if ok:
+                    done += 1
+                    streak = 0
+                    self.log(f"   [{n}/{len(opts)}] {t}  - NC added", "ok")
+                else:
+                    failed += 1
+                    streak += 1
+                    self.log(f"   [{n}/{len(opts)}] {t}  - FAILED: {why}", "err")
+                    if streak >= 3:
+                        self.log("   Three failures in a row - stopping. Check the page.", "err")
+                        break
+                await asyncio.sleep(0.4)
+            except FatalError:
+                raise
+            except Exception as exc:
+                failed += 1
+                streak += 1
+                self.log(f"   [{n}/{len(opts)}] {t}  - FAILED: {(str(exc).strip().splitlines() or [repr(exc)])[0][:160]}", "err")
+                if streak >= 3:
+                    break
+        self.log(f"   NC added for {done} farmer(s)" + (f", {failed} failed" if failed else "") + ".",
+                 "ok" if not failed else "warn")
+
+        # 3 - NC status (and action taken) for every farmer in the 'non complying members' list
+        info = await page.evaluate(self._JS_NC_ROWS)
+        if not info["found"] or not info["rows"]:
+            self.log("   The list of non complying members was not found, so NC status was not set.", "warn")
+        elif nc_status or action:
+            first = next((r for r in info["rows"] if r["nc"]), None)
+            if first:
+                self.log("   NC Status choices: " + (", ".join(t for _, t in first["nc"]["options"] if not norm(t).startswith("--")) or "none"), "info")
+            first = next((r for r in info["rows"] if r["act"]), None)
+            if first:
+                self.log("   Action Taken choices: " + (", ".join(t for _, t in first["act"]["options"] if not norm(t).startswith("--")) or "none"), "info")
+            set_n = bad = 0
+            for r in info["rows"]:
+                for tag, wanted, key in (("nc", nc_status, "nc"), ("act", action, "act")):
+                    if not wanted or not r[key]:
+                        continue
+                    opt = self._match_status(r[key]["options"], wanted)
+                    if opt is None:
+                        self.log(f"   {r['name']}: {wanted!r} is not one of the choices - left as it is", "err")
+                        bad += 1
+                        continue
+                    if norm(r[key]["current"]) == norm(opt[1]):
+                        set_n += 1
+                        continue
+                    s2 = page.locator(f'[data-pgs-ncsel="{r["ri"]}-{tag}"]').first
+                    await self.choose(s2, opt)
+                    if norm(await self.selected_text(s2)) == norm(opt[1]):
+                        set_n += 1
+                    else:
+                        self.log(f"   {r['name']}: the portal did not keep {wanted!r}", "err")
+                        bad += 1
+                    await asyncio.sleep(0.15)
+            self.log(f"   NC status / action set for {len(info['rows'])} farmer(s): {set_n} choices done"
+                     + (f", {bad} problems" if bad else ""), "ok" if not bad else "warn")
+        else:
+            self.log("   NC status and action taken left as the portal set them.", "info")
+
+        # 4 - the rest: recommended status
+        await self.set_member_status(page, status, empty_ok=True, final=False)
+        self.log("   Nothing was submitted - check the page, then click Submit yourself.", "head")
 
     async def wait_for_ready(self, context):
         self.emit(("login",))
@@ -1861,7 +2228,12 @@ class MainScreen(ctk.CTkFrame):
 
         self.comply = tk.StringVar(value="Yes")
         self.status_text = tk.StringVar(value="PGS GREEN 2")
-        self.status_values = ["PGS GREEN 2"]
+        self.status_values = ["PGS GREEN 2", "PGS GREEN 1"]
+        self.nc_clause = tk.StringVar(value="Fertilization")
+        self.nc_detail = tk.StringVar(value="Suspected use of chemical fertilizer")
+        self.nc_status = tk.StringVar(value="Major")
+        self.nc_action = tk.StringVar(value="")
+        self.nc_count = tk.StringVar(value="")
         self.category = tk.StringVar(value="")
         self.crop = tk.StringVar(value="")
         self.excel = tk.StringVar()
@@ -1974,6 +2346,31 @@ class MainScreen(ctk.CTkFrame):
         self.status_combo.pack(side="left", padx=(8, 10))
         self.load_btn = button(row, "Load options from page", self._load_status_options, width=190, state="disabled")
         self.load_btn.pack(side="left")
+
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(14, 0))
+        label(row, "Give NC (non-compliance) to farmers", 12, "#f4f4f6", "bold").pack(side="left")
+        label(row, "   clause No + ticked reason + every farmer + NC status", 11, MUTED).pack(side="left")
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(8, 0))
+        label(row, "Clause:", 12, SOFT).pack(side="left")
+        entry(row, self.nc_clause, width=140).pack(side="left", padx=(8, 18))
+        label(row, "Reason to tick:", 12, SOFT).pack(side="left")
+        entry(row, self.nc_detail, width=330).pack(side="left", padx=(8, 0))
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(8, 0))
+        label(row, "NC status:", 12, SOFT).pack(side="left")
+        combo(row, self.nc_status, ["Major", "Minor"], 110).pack(side="left", padx=(8, 18))
+        label(row, "Action taken:", 12, SOFT).pack(side="left")
+        entry(row, self.nc_action, width=190, placeholder_text="leave as the portal sets it").pack(side="left", padx=(8, 18))
+        label(row, "Farmers:", 12, SOFT).pack(side="left")
+        entry(row, self.nc_count, width=70, placeholder_text="all").pack(side="left", padx=(8, 0))
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(10, 0))
+        self.draft_btn = button(row, "1  Open draft + Update & Next", self._open_draft, width=250, state="disabled")
+        self.draft_btn.pack(side="left")
+        self.nc_btn = button(row, "2  Give NC to farmers + set status", self._give_nc, width=270, state="disabled")
+        self.nc_btn.pack(side="left", padx=10)
 
         # buttons
         bar = ctk.CTkFrame(self, fg_color="transparent")
@@ -2197,6 +2594,41 @@ class MainScreen(ctk.CTkFrame):
         self.status.configure(text="Filling the compliance page...", text_color=MUTED)
         self.cmd_q.put(("compliance", {"answer": answer, "status": status}))
 
+    def _open_draft(self):
+        if ask(self.app, "Open the draft?",
+               "The tool will open the first row with status 'Draft' in the Peers Appraisal List and click "
+               "'Update & Next' to reach the compliance page.\n\nIt does not press Submit.",
+               ("Cancel", "Open draft"), primary=1, tone="info") != 1:
+            return
+        self._set_compliance_buttons(False)
+        self.status.configure(text="Opening the draft...", text_color=MUTED)
+        self.cmd_q.put(("open_draft",))
+
+    def _give_nc(self):
+        clause, detail = self.nc_clause.get().strip(), self.nc_detail.get().strip()
+        if not clause or not detail:
+            return self._bad("Please fill in the clause and the reason to tick.")
+        count = self.nc_count.get().strip()
+        if count and not (count.isdigit() and int(count) > 0):
+            return self._bad("'Farmers' must be a number, or empty for every farmer.")
+        status = self.status_text.get().strip()
+        who = f"the first {count} farmers" if count else "every farmer in the Farmer box"
+        rest = (f"The members left in the complying list get Recommended Status \"{status}\"."
+                if status else "The complying list is left as it is.")
+        if ask(self.app, "Give NC to the farmers?",
+               f"On the compliance page the tool will answer Yes for every clause except {clause}, answer No for "
+               f"{clause}, tick \"{detail}\" and add {who}, one by one. Then it sets NC status "
+               f"\"{self.nc_status.get().strip() or 'as is'}\" for each of them. {rest}\n\n"
+               "It does not press Submit - you check the page and do that yourself.",
+               ("Cancel", "Start"), primary=1, tone="info") != 1:
+            return
+        self._save_ui_settings()
+        self._set_compliance_buttons(False)
+        self.status.configure(text="Giving NC to farmers...", text_color=MUTED)
+        self.cmd_q.put(("nc", {"clause": clause, "detail": detail, "nc_status": self.nc_status.get().strip(),
+                               "action": self.nc_action.get().strip(), "count": int(count) if count else 0,
+                               "others_yes": True, "status": status}))
+
     def _load_status_options(self):
         self.comp_btn.configure(state="disabled")
         self.load_btn.configure(state="disabled")
@@ -2206,6 +2638,8 @@ class MainScreen(ctk.CTkFrame):
         st = "normal" if on else "disabled"
         self.comp_btn.configure(state=st)
         self.load_btn.configure(state=st)
+        self.draft_btn.configure(state=st)
+        self.nc_btn.configure(state=st)
 
     def _pause(self):
         if self.pause_event.is_set():                       # resume
@@ -2259,8 +2693,9 @@ class MainScreen(ctk.CTkFrame):
                 elif m[0] == "cmd_done":
                     if self.is_running():
                         self._set_compliance_buttons(not self.pause_btn.cget("state") == "normal" or self.adding_done)
-                        self.status.configure(text="Done - check the page in the browser" if m[1] == "compliance"
-                                              else self.status.cget("text"), text_color=GREEN if m[1] == "compliance" else MUTED)
+                        done_cmd = m[1] in ("compliance", "nc", "open_draft")
+                        self.status.configure(text="Done - check the page in the browser" if done_cmd
+                                              else self.status.cget("text"), text_color=GREEN if done_cmd else MUTED)
                 elif m[0] == "paused":
                     if m[1]:
                         self.status.configure(text="Paused - click Resume to continue", text_color=AMBER)
@@ -2326,6 +2761,8 @@ class MainScreen(ctk.CTkFrame):
             "start_at": self.start_at.get(), "max_count": self.max_count.get(), "test_mode": self.test_mode.get(),
             "slow_mo": self.slow_mo.get(), "out": self.out_dir.get(),
             "comply": self.comply.get(), "status_text": self.status_text.get(), "status_values": self.status_values,
+            "nc_clause": self.nc_clause.get(), "nc_detail": self.nc_detail.get(), "nc_status": self.nc_status.get(),
+            "nc_action": self.nc_action.get(), "nc_count": self.nc_count.get(),
         })
 
     def _load_ui_settings(self):
@@ -2348,6 +2785,14 @@ class MainScreen(ctk.CTkFrame):
         self.out_dir.set(d.get("out", str(default_output_dir())))
         self.comply.set(d.get("comply", "Yes"))
         self.status_values = list(d.get("status_values") or ["PGS GREEN 2"])
+        for v in ("PGS GREEN 2", "PGS GREEN 1"):
+            if v not in self.status_values:
+                self.status_values.append(v)
+        self.nc_clause.set(d.get("nc_clause", "Fertilization") or "Fertilization")
+        self.nc_detail.set(d.get("nc_detail", "Suspected use of chemical fertilizer") or "Suspected use of chemical fertilizer")
+        self.nc_status.set(d.get("nc_status", "Major"))
+        self.nc_action.set(d.get("nc_action", ""))
+        self.nc_count.set(d.get("nc_count", ""))
         self.status_combo.configure(values=self.status_values)
         self.status_text.set(d.get("status_text", "PGS GREEN 2"))
 
