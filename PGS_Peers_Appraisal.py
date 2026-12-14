@@ -126,6 +126,7 @@ class Config:
     start_at: int = 1           # start at this farmer number of the dropdown list
     max_count: int = 0          # 0 = all farmers
     test_mode: bool = False     # fill the first farmer but do NOT press ADD
+    ignore_offered: bool = False  # add the farmer even when the Excel area differs from the portal's offered area
     slow_mo: int = 100
     base_url: str = BASE_URL
     browser_channel: str = ""   # "", "msedge", "chrome" or "chromium" (preferred first)
@@ -263,7 +264,9 @@ def _header_scan(rows, picks=("", "", ""), block=""):
                 m = re.search(r"yield[^A-Za-z]*(?:in)?\s*\(?q\)?\s*(.*)$", low[y], flags=re.I)
                 crop = re.sub(r"[()]", " ", m.group(1)).strip().upper() if m else ""
             labels = [(j, low[j]) for j in range(width) if low[j] and j not in (n, f)]
-            return dict(cols=(n, o, y, sc), father=f, first=i + 1 + (1 if merged else 0), crop=crop,
+            cropcol = next((j for j, c in enumerate(cells) if c.strip() in ("crop", "crop name", "name of crop",
+                                                                            "name of the crop", "crops")), None)
+            return dict(cols=(n, o, y, sc), father=f, cropcol=cropcol, first=i + 1 + (1 if merged else 0), crop=crop,
                         labels=labels, used_picks=use, groups=groups, reg=reg, block_ok=bfound)
     return None
 
@@ -344,6 +347,7 @@ def read_specials_excel(path: str, sheet_index: int = 0, picks=("", "", ""), not
         except (ValueError, TypeError):
             return False
     lines, skipped, bad_run, not_grown = [], 0, 0, 0
+    crops_seen = {}
     for r in rows[first:]:
         def cell(k):
             return r[k] if k is not None and k < len(r) else None
@@ -373,8 +377,17 @@ def read_specials_excel(path: str, sheet_index: int = 0, picks=("", "", ""), not
             if tot:
                 alts.append(tot)
         alts = [a for i, a in enumerate(alts) if abs(a - nums[0]) > 1e-9 and a not in alts[:i]]
+        cv = re.sub(r"\s+", " ", str(cell(h.get("cropcol")) or "")).strip().upper() if h.get("cropcol") is not None else ""
+        if cv:
+            crops_seen[cv] = crops_seen.get(cv, 0) + 1
         lines.append(f"{name}{' S/O ' + dad if dad else ''}, " + ", ".join(fmt_num(round(x, 6)) for x in nums)
                      + (", " + "/".join(fmt_num(round(a, 6)) for a in alts) if alts else ""))
+    if crops_seen and (not crop or crop in ("T", "MT", "Q", "QT", "QTL", "KG", "KGS", "TON", "TONS", "QUINTAL", "MT)", "QT)")):
+        # the crop is written in a 'Crop Name' column, not in a heading (a bare unit such as "(QT)" is not a crop)
+        crop = max(crops_seen, key=crops_seen.get)
+        if notes is not None and len(crops_seen) > 1:
+            notes.append(f"the 'Crop Name' column has several crops ({', '.join(crops_seen)}); {crop} is used - "
+                         f"type another crop in the Crop box and run again for the others")
     if notes is not None and not_grown:
         notes.append(f"{not_grown} farmer(s) in the sheet have no {crop or 'value'} (blank / NA) - they are not added")
     if not lines and not_grown:
@@ -897,6 +910,10 @@ class Runner:
             vals = [l[1]] + [x for x in (l[4].split("/") if len(l) > 4 and l[4] else []) if x]
             return any(abs(to_num(v) - offered) <= 1e-6 for v in vals)
         cands = [l for l in lines if offered_ok(l)]
+        if not cands and cfg.ignore_offered:
+            cands = list(lines[:1])
+            said = " / ".join(sorted({l[1] for l in cands}))
+            note = f"area differs (Excel {said} ha, portal offered {shown} ha) - added with the Excel numbers"
         if not cands:
             said = " / ".join(sorted({v for l in lines for v in [l[1]] + (l[4].split("/") if len(l) > 4 and l[4] else [])}))
             return ("Skipped", shown, "", "", "", f"the Excel says area {said} ha but the portal shows offered "
@@ -908,7 +925,7 @@ class Runner:
         lines.remove(sp)                      # a second farmer with the same name takes the next row
         self.used_names.add(text)
         area, yld, own = fmt_num(to_num(sp[1])), sp[2], sp[3]        # the crop's own area from the Excel
-        note = "from Excel"
+        note = (note + "; " if note else "") + "from Excel"
         for key, val in (("area", area), ("yield", yld), ("self", own)):
             await f[key].fill(val, timeout=ACTION_TIMEOUT)
         got = [(await f[k].input_value()).strip() for k in ("area", "yield", "self")]
@@ -2405,6 +2422,7 @@ class MainScreen(ctk.CTkFrame):
         self.start_at = tk.StringVar(value="1")
         self.max_count = tk.StringVar(value="")
         self.test_mode = tk.BooleanVar(value=False)
+        self.ignore_offered = tk.BooleanVar(value=False)
         self.slow_mo = tk.StringVar(value="100")
         self.out_dir = tk.StringVar(value=str(default_output_dir()))
         self._build()
@@ -2488,6 +2506,10 @@ class MainScreen(ctk.CTkFrame):
         row = ctk.CTkFrame(b, fg_color="transparent")
         row.pack(fill="x", pady=(8, 0))
         checkbox(row, "Test mode: fill the first farmer but do NOT press ADD", self.test_mode).pack(side="left")
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(6, 0))
+        checkbox(row, "Add the farmer even if the Excel area differs from the portal's offered area "
+                      "(uses the Excel yield / consumption)", self.ignore_offered).pack(side="left")
         button(row, "Browse...", self._browse_out, width=100).pack(side="right")
         entry(row, self.out_dir, width=250).pack(side="right", padx=(0, 10))
         label(row, "Save results to:", 12, SOFT).pack(side="right", padx=(0, 10))
@@ -2698,7 +2720,7 @@ class MainScreen(ctk.CTkFrame):
         except ValueError:
             return self._bad("Delay must be a number of milliseconds.")
         return Config(out_dir=self.out_dir.get().strip() or str(default_output_dir()), category=category, crop=crop,
-                      excel_file=excel, sheet=sheet, col_offered=cols[0], col_yield=cols[1], col_home=cols[2], crop_block=block, start_at=start, max_count=mx, test_mode=self.test_mode.get(), slow_mo=slow,
+                      excel_file=excel, sheet=sheet, col_offered=cols[0], col_yield=cols[1], col_home=cols[2], crop_block=block, start_at=start, max_count=mx, test_mode=self.test_mode.get(), ignore_offered=self.ignore_offered.get(), slow_mo=slow,
                       browser_channel=load_settings().get("browser_channel", ""))
 
     # ── actions ──
@@ -2991,7 +3013,7 @@ class MainScreen(ctk.CTkFrame):
             "category": self.category.get(), "crop": self.crop.get(),
             "excel": self.excel.get(), "sheet": self.sheet_names.get(self.sheet_choice.get(), ""),
             "crop_block": self.crop_block.get(), "col_off": self.col_off.get(), "col_yld": self.col_yld.get(), "col_home": self.col_home.get(),
-            "start_at": self.start_at.get(), "max_count": self.max_count.get(), "test_mode": self.test_mode.get(),
+            "start_at": self.start_at.get(), "max_count": self.max_count.get(), "test_mode": self.test_mode.get(), "ignore_offered": self.ignore_offered.get(),
             "slow_mo": self.slow_mo.get(), "out": self.out_dir.get(),
             "comply": self.comply.get(), "status_text": self.status_text.get(), "status_values": self.status_values,
             "nc_blocks": [[b_["clause"].get(), b_["detail"].get()] for b_ in self.nc_blocks],
@@ -3015,6 +3037,7 @@ class MainScreen(ctk.CTkFrame):
         self.start_at.set(d.get("start_at", "1"))
         self.max_count.set(d.get("max_count", ""))
         self.test_mode.set(d.get("test_mode", False))
+        self.ignore_offered.set(d.get("ignore_offered", False))
         self.slow_mo.set(d.get("slow_mo", "100"))
         self.out_dir.set(d.get("out", str(default_output_dir())))
         self.comply.set(d.get("comply", "Yes"))
