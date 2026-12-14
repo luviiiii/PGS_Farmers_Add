@@ -386,6 +386,52 @@ def read_specials_excel(path: str, sheet_index: int = 0, picks=("", "", ""), not
     return lines, max(skipped, 0), None, crop
 
 
+def read_suspended_excel(path: str, sheet_index: int = 0, picks=("", "", ""), block="", col="", text=""):
+    """Farmers marked as suspended on one sheet. col = heading of the column that says it ("" = look in every cell
+    of the farmer's row); text = the word to look for (default 'suspend'; with a chosen column and no word, any
+    filled cell counts). Returns (farmer lines 'NAME S/O FATHER', error or None)."""
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except Exception as e:
+        return None, f"Could not open the Excel file: {e}"
+    ws = wb.worksheets[min(max(sheet_index, 0), len(wb.worksheets) - 1)]
+    rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    wb.close()
+    h = _header_scan(rows, tuple(picks), block)
+    if not h:
+        return None, "The column headings were not found on that sheet."
+    n, father, first = h["cols"][0], h["father"], h["first"]
+    sc = None
+    col = str(col or "").strip()
+    if col:
+        m = re.search(r"\(column (\d+)\)\s*$", col)
+        if m:
+            sc = int(m.group(1)) - 1
+        else:
+            sc = next((j for j, t in h["labels"] if norm(t) == norm(col)), None)
+            if sc is None:
+                return None, f"The column '{col}' was not found on that sheet."
+    word = norm(text) or ("" if sc is not None else "suspend")
+    out = []
+    for r in rows[first:]:
+        def cell(k):
+            return r[k] if k is not None and k < len(r) else None
+        name = re.sub(r"\s+", " ", re.sub(r"[\t,;|]+", " ", str(cell(n) or ""))).strip()
+        if not name:
+            continue
+        if sc is not None:
+            v = norm(cell(sc))
+            hit = bool(v) and (word in v if word else v not in ("no", "na", "n/a", "nil", "-", "--", "none"))
+        else:
+            if not any(isinstance(c, (int, float)) for c in r):
+                continue                                   # notes under the table, not a farmer row
+            hit = any(word in norm(c) for k, c in enumerate(r) if c is not None and k != n)
+        if hit:
+            dad = re.sub(r"\s+", " ", re.sub(r"[\t,;|]+", " ", str(cell(father) or ""))).strip() if father is not None else ""
+            out.append(f"{name} S/O {dad}" if dad else name)
+    return out, None
+
+
 def special_map(specials, options):
     """Which dropdown farmer gets which line(s). Returns ({farmer text: [lines]}, {farmer text: why skipped},
     [lines that matched nobody]). Two farmers with the same name and father are fine - each takes the line whose
@@ -699,6 +745,7 @@ class Runner:
         else:
             raise FatalError("The group name could not be read from the page, so the sheet cannot be chosen "
                              "automatically. Choose the sheet in the app (Sheet box) and try again.")
+        self.sheet_idx = idx
         notes = []
         lines, skipped, err, crop = read_specials_excel(cfg.excel_file, idx, self.picks(), notes, self.block())
         if err:
@@ -1384,9 +1431,31 @@ class Runner:
         if not items or any(not c or not d for c, d in items):
             self.log("   Every NC line needs a clause and the reason to tick.", "err")
             return
+        only = bool(job.get("only_suspended"))
         self.log("=== Non-compliance: " + "; ".join(f"{c} = No ({d})" for c, d in items)
-                 + (f" - first {count} farmer(s)" if count else " - every farmer") + " ===", "head")
+                 + (" - only farmers marked suspended in the Excel" if only else
+                    (f" - first {count} farmer(s)" if count else " - every farmer")) + " ===", "head")
         t0 = time.time()
+        susp = []
+        if only:
+            idx = getattr(self, "sheet_idx", None)
+            if idx is None:
+                sheets, err = excel_sheets(self.cfg.excel_file)
+                names = [n for n, _ in sheets] if sheets else []
+                idx = names.index(self.cfg.sheet) if self.cfg.sheet in names else 0
+                self.log("   (the sheet was not chosen in this run - using "
+                         f"{'the sheet you selected' if self.cfg.sheet in names else 'the first sheet'})", "warn")
+            susp, err = read_suspended_excel(self.cfg.excel_file, idx, self.picks(), self.block(),
+                                             str(job.get("susp_col", "")), str(job.get("susp_text", "")))
+            if err:
+                self.log(f"   {err}", "err")
+                return
+            self.log(f"   Farmers marked suspended in the Excel: {len(susp)}"
+                     + (" - " + "; ".join(susp[:6]) + (" ..." if len(susp) > 6 else "") if susp else ""),
+                     "ok" if susp else "warn")
+            if not susp:
+                self.log("   Nobody is marked suspended, so no NC is given: every clause is answered Yes and everyone "
+                         "gets the recommended status. (Check the 'Suspended column' / word in the app if that is wrong.)", "warn")
         page = await self.find_page_with(context, self._FIND_CLAUSES)
         if page is None:
             tab = context.pages[-1] if context.pages else None
@@ -1415,7 +1484,11 @@ class Runner:
             targets.append((r, detail))
 
         # 1 - Yes for every other clause (one quick call)
-        ids = [f'{r["i"]}-yes' for r in rows if all(r is not t[0] for t in targets) and "yes" in r["radios"]]
+        if only and not susp:
+            targets_run = []
+        else:
+            targets_run = targets
+        ids = [f'{r["i"]}-yes' for r in rows if all(r is not t[0] for t in targets_run) and "yes" in r["radios"]]
         res = await page.evaluate("""(ids) => ids.map(id => { const e = document.querySelector('[data-pgs-radio="' + id + '"]');
                                    if (e && !e.checked) e.click(); return !!(e && e.checked); })""", ids)
         self.log(f"   Other clauses answered Yes: {sum(1 for x in res if x)} of {len(ids)}",
@@ -1423,7 +1496,7 @@ class Runner:
 
         # 2 - for every chosen clause: No, then every farmer (tick the reason, press ADD)
         total_done = total_failed = 0
-        for r, detail in targets:
+        for r, detail in targets_run:
             await page.locator(f'[data-pgs-radio="{r["i"]}-no"]').first.evaluate(
                 "e => { if (!e.checked) e.click(); return e.checked; }")
             row = page.locator(f'[data-pgs-row="{r["i"]}"]')
@@ -1438,10 +1511,20 @@ class Runner:
             await asyncio.sleep(0.25)
             opts = [o for o in await self.read_options(row.locator("select").first)
                     if not norm(o[1]).startswith("--") and norm(o[1]) not in ("", "select")]
+            if only:
+                chosen, clash, unmatched = special_map([(x,) for x in susp], opts)
+                for t_, why in clash.items():
+                    self.log(f"   {t_}: {why}", "warn")
+                if unmatched:
+                    self.log(f"   Suspended in the Excel but not in the portal's Farmer box ({len(unmatched)}): "
+                             + "; ".join(unmatched[:8]) + (" ..." if len(unmatched) > 8 else ""), "warn")
+                opts = [o for o in opts if o[1] in chosen]
             if count:
                 opts = opts[:count]
             if not opts:
-                self.log(f"   {r['label']}: the Farmer box is empty (everyone may already be added).", "warn")
+                self.log(f"   {r['label']}: no farmer to give NC to"
+                         + ("" if only else " (the Farmer box is empty - everyone may already be added)") + " - set back to Yes.", "warn")
+                await page.locator(f'[data-pgs-radio="{r["i"]}-yes"]').first.evaluate("e => { if (!e.checked) e.click(); }")
                 continue
             self.log(f"   {r['label']}: giving NC to {len(opts)} farmer(s) - reason \"{detail}\"", "head")
             done = failed = 0
@@ -2278,6 +2361,9 @@ def checkbox(parent, text, var):
 
 AUTO_SHEET = "Auto - the sheet of the group open on the portal"
 AUTO_COL = "Auto"
+NC_SUSP = "Only farmers marked suspended in the Excel"
+NC_ALL = "Every farmer in the Farmer box"
+ANY_COL = "(any column)"
 
 
 class MainScreen(ctk.CTkFrame):
@@ -2299,6 +2385,9 @@ class MainScreen(ctk.CTkFrame):
         self.nc_status = tk.StringVar(value="Major")
         self.nc_action = tk.StringVar(value="")
         self.nc_count = tk.StringVar(value="")
+        self.nc_who = tk.StringVar(value=NC_SUSP)
+        self.nc_scol = tk.StringVar(value=ANY_COL)
+        self.nc_stext = tk.StringVar(value="suspend")
         self.nc_status_values = list(Runner.DEFAULT_NC_STATUS)
         self.nc_action_values = list(Runner.DEFAULT_NC_ACTION)
         self.nc_clause_values = []
@@ -2437,6 +2526,16 @@ class MainScreen(ctk.CTkFrame):
         label(row, "Farmers:", 12, SOFT).pack(side="left")
         entry(row, self.nc_count, width=70, placeholder_text="all").pack(side="left", padx=(8, 0))
         row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(8, 0))
+        label(row, "Give NC to:", 12, SOFT).pack(side="left")
+        self.nc_who_combo = combo(row, self.nc_who, [NC_SUSP, NC_ALL], 300)
+        self.nc_who_combo.pack(side="left", padx=(8, 18))
+        label(row, "Suspended is written in:", 12, SOFT).pack(side="left")
+        self.nc_scol_combo = combo(row, self.nc_scol, [ANY_COL], 190)
+        self.nc_scol_combo.pack(side="left", padx=(8, 18))
+        label(row, "word:", 12, SOFT).pack(side="left")
+        entry(row, self.nc_stext, width=90, placeholder_text="suspend").pack(side="left", padx=(8, 0))
+        row = ctk.CTkFrame(b, fg_color="transparent")
         row.pack(fill="x", pady=(10, 0))
         self.draft_btn = button(row, "1  Open draft + Update & Next", self._open_draft, width=250, state="disabled")
         self.draft_btn.pack(side="left")
@@ -2536,6 +2635,8 @@ class MainScreen(ctk.CTkFrame):
                 shown.append(t if seen[t] == 1 else f"{t} (column {j + 1})")
             for cb in self.col_combos:
                 cb.configure(values=[AUTO_COL] + shown)
+            if getattr(self, "nc_scol_combo", None) is not None:
+                self.nc_scol_combo.configure(values=[ANY_COL] + shown)
             crops = sheet_crops(p, idx) if labels else []
             self.block_combo.configure(values=[AUTO_COL] + crops)
             if self.crop_block.get() not in [AUTO_COL] + crops:
@@ -2728,7 +2829,12 @@ class MainScreen(ctk.CTkFrame):
         if count and not (count.isdigit() and int(count) > 0):
             return self._bad("'Farmers' must be a number, or empty for every farmer.")
         status = self.status_text.get().strip()
-        who = f"the first {count} farmers" if count else "every farmer in the Farmer box"
+        only = self.nc_who.get() != NC_ALL
+        scol = "" if self.nc_scol.get() == ANY_COL else self.nc_scol.get().strip()
+        stext = self.nc_stext.get().strip()
+        who = (("only the farmers marked suspended in the Excel" + (f" (column '{scol}')" if scol else "")
+                + (f", limited to {count}" if count else "")) if only else
+               (f"the first {count} farmers" if count else "every farmer in the Farmer box"))
         lines = "\n".join(f"  - {i['clause']}: {i['detail']}" for i in items)
         rest = (f"The members left in the complying list get Recommended Status \"{status}\"."
                 if status else "The complying list is left as it is.")
@@ -2744,7 +2850,7 @@ class MainScreen(ctk.CTkFrame):
         self.status.configure(text="Giving NC to farmers...", text_color=MUTED)
         self.cmd_q.put(("nc", {"items": items, "nc_status": self.nc_status.get().strip(),
                                "action": self.nc_action.get().strip(), "count": int(count) if count else 0,
-                               "status": status}))
+                               "status": status, "only_suspended": only, "susp_col": scol, "susp_text": stext}))
 
     def _load_status_options(self):
         self.comp_btn.configure(state="disabled")
@@ -2890,6 +2996,7 @@ class MainScreen(ctk.CTkFrame):
             "comply": self.comply.get(), "status_text": self.status_text.get(), "status_values": self.status_values,
             "nc_blocks": [[b_["clause"].get(), b_["detail"].get()] for b_ in self.nc_blocks],
             "nc_status": self.nc_status.get(), "nc_action": self.nc_action.get(), "nc_count": self.nc_count.get(),
+            "nc_who": self.nc_who.get(), "nc_scol": self.nc_scol.get(), "nc_stext": self.nc_stext.get(),
         })
 
     def _load_ui_settings(self):
@@ -2925,6 +3032,9 @@ class MainScreen(ctk.CTkFrame):
         self.nc_status.set(d.get("nc_status", "Major"))
         self.nc_action.set(d.get("nc_action", ""))
         self.nc_count.set(d.get("nc_count", ""))
+        self.nc_who.set(d.get("nc_who", NC_SUSP))
+        self.nc_scol.set(d.get("nc_scol", ANY_COL))
+        self.nc_stext.set(d.get("nc_stext", "suspend"))
         self.status_combo.configure(values=self.status_values)
         self.status_text.set(d.get("status_text", "PGS GREEN 2"))
 
